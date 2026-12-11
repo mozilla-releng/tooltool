@@ -3,6 +3,7 @@ trust-domain: "releng"
 task-priority: low
 
 taskgraph:
+  decision-parameters: 'tooltool_taskgraph.parameters:get_decision_parameters'
   cached-task-prefix: "releng.v2.tooltool"
   repositories:
     tooltool:
