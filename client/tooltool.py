@@ -42,6 +42,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, contextmanager
 from functools import wraps
 from io import open
@@ -58,12 +59,13 @@ __version__ = "1.4.0"
 REQUEST_HEADER_ATTRIBUTE_CHARS = re.compile(
     r"^[ a-zA-Z0-9_\!#\$%&'\(\)\*\+,\-\./\:;<\=>\?@\[\]\^`\{\|\}~]*$"
 )
+DEFAULT_JOBS = 8
 DEFAULT_MANIFEST_NAME = "manifest.tt"
 TOOLTOOL_PACKAGE_SUFFIX = ".TOOLTOOL-PACKAGE"
 HAWK_VER = 1
 
 import urllib.request as urllib2
-from http.client import HTTPConnection, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request
@@ -863,11 +865,11 @@ def touch(f):
         log.warning("impossible to update utime of file %s" % f)
 
 
-def _urlopen(req):
+def _urlopen(req, **kwargs):
     ssl_context = None
     if os.name == "nt":
         ssl_context = ssl.create_default_context(cafile=certifi.where())
-    return urllib2.urlopen(req, context=ssl_context)
+    return urllib2.urlopen(req, context=ssl_context, **kwargs)
 
 
 @contextmanager
@@ -875,64 +877,70 @@ def _urlopen(req):
 def request(url, auth_file=None):
     req = Request(url)
     _authorize(req, auth_file)
-    with closing(_urlopen(req)) as f:
+    with closing(_urlopen(req, timeout=30)) as f:
         log.debug("opened %s for reading" % url)
         yield f
 
 
-def fetch_file(base_urls, file_record, grabchunk=1024 * 4, auth_file=None, region=None):
-    # A file which is requested to be fetched that exists locally will be
-    # overwritten by this function
+def _remove_temp_file(path):
+    try:
+        os.remove(path)
+    except OSError:
+        log.warning("Could not remove temporary file %s", path, exc_info=True)
+
+
+def fetch_file(
+    base_urls, file_record, grabchunk=1024 * 4, auth_file=None, region=None, stop=None
+):
     fd, temp_path = tempfile.mkstemp(dir=os.getcwd())
     os.close(fd)
-    fetched_path = None
+    fetched = False
+    try:
+        fetched = _fetch_to_path(
+            temp_path, base_urls, file_record, grabchunk, auth_file, region, stop
+        )
+        if fetched:
+            return os.path.basename(temp_path)
+    finally:
+        if not fetched:
+            _remove_temp_file(temp_path)
+
+
+def _fetch_to_path(temp_path, base_urls, file_record, grabchunk, auth_file, region, stop):
     for base_url in base_urls:
+        if stop is not None and stop.is_set():
+            return False
         # Generate the URL for the file on the server side
         url = urljoin(base_url, "%s/%s" % (file_record.algorithm, file_record.digest))
         if region is not None:
             url += "?region=" + region
 
-        log.info("Attempting to fetch from '%s'..." % base_url)
+        log.info("Attempting to fetch %s from '%s'...", file_record.filename, base_url)
 
         # Well, the file doesn't exist locally.  Let's fetch it.
         try:
             with request(url, auth_file) as f, open(temp_path, mode="wb") as out:
-                k = True
-                size = 0
-                while k:
+                while True:
+                    if stop is not None and stop.is_set():
+                        return False
                     # TODO: print statistics as file transfers happen both for info and to stop
                     # buildbot timeouts
                     indata = f.read(grabchunk)
+                    if not indata:
+                        break
                     out.write(indata)
-                    size += len(indata)
-                    if len(indata) == 0:
-                        k = False
                 log.info(
                     "File %s fetched from %s as %s"
                     % (file_record.filename, base_url, temp_path)
                 )
-                fetched_path = temp_path
-                break
-        except (URLError, HTTPError, ValueError):
+                return True
+        except (OSError, HTTPException, ValueError):
             log.info(
                 "...failed to fetch '%s' from %s" % (file_record.filename, base_url),
                 exc_info=True,
             )
-        except IOError:  # pragma: no cover
-            log.info(
-                "failed to write to temporary file for '%s'" % file_record.filename,
-                exc_info=True,
-            )
 
-    # cleanup temp file in case of issues
-    if fetched_path:
-        return os.path.split(fetched_path)[1]
-    else:
-        try:
-            os.remove(temp_path)
-        except OSError:  # pragma: no cover
-            pass
-        return None
+    return False
 
 
 def clean_path(dirname):
@@ -1065,6 +1073,42 @@ def unpack_file(filename):
     return True
 
 
+def _download_files(records, base_urls, auth_file, region, jobs):
+    stop = threading.Event()
+    downloads = [None] * len(records)
+
+    def download(index):
+        if stop.is_set():
+            return
+        record = records[index]
+        log.debug("fetching %s" % record.filename)
+        downloads[index] = fetch_file(
+            base_urls, record, auth_file=auth_file, region=region, stop=stop
+        )
+
+    executor = None
+    try:
+        if jobs == 1 or len(records) < 2:
+            for index in range(len(records)):
+                download(index)
+        else:
+            executor = ThreadPoolExecutor(max_workers=jobs)
+            futures = [executor.submit(download, i) for i in range(len(records))]
+            for future in as_completed(futures):
+                future.result()
+    except BaseException:
+        stop.set()
+        raise
+    finally:
+        if executor:
+            executor.shutdown(wait=True)
+        if stop.is_set():
+            for path in downloads:
+                if path:
+                    _remove_temp_file(path)
+    return downloads
+
+
 def fetch_files(
     manifest_file,
     base_urls,
@@ -1072,7 +1116,11 @@ def fetch_files(
     cache_folder=None,
     auth_file=None,
     region=None,
+    jobs=DEFAULT_JOBS,
 ):
+    if not isinstance(jobs, int) or jobs < 1:
+        raise ValueError("jobs must be a positive integer")
+
     # Lets load the manifest file
     try:
         manifest = open_manifest(manifest_file)
@@ -1093,7 +1141,7 @@ def fetch_files(
     # We want to track files that fail to be fetched as well as
     # files that are fetched
     failed_files = []
-    fetched_files = []
+    to_fetch = []
 
     # Files that we want to unpack.
     unpack_files = []
@@ -1150,29 +1198,19 @@ def fetch_files(
                     % (f.filename, cache_folder)
                 )
 
-        # now I will try to fetch all files which are not already present and
-        # valid, appending a suffix to avoid race conditions
-        temp_file_name = None
-        # 'filenames' is the list of filenames to be managed, if this variable
-        # is a non empty list it can be used to filter if filename is in
-        # present_files, it means that I have it already because it was already
-        # either in the working dir or in the cache
-        if (
-            f.filename in filenames or len(filenames) == 0
-        ) and f.filename not in present_files:
-            log.debug("fetching %s" % f.filename)
-            temp_file_name = fetch_file(
-                base_urls, f, auth_file=auth_file, region=region
-            )
-            if temp_file_name:
-                fetched_files.append((f, temp_file_name))
-            else:
-                failed_files.append(f.filename)
+        if (not filenames or f.filename in filenames) and f.filename not in present_files:
+            to_fetch.append(f)
         else:
             log.debug("skipping %s" % f.filename)
 
+    downloads = _download_files(to_fetch, base_urls, auth_file, region, jobs)
+
     # lets ensure that fetched files match what the manifest specified
-    for localfile, temp_file_name in fetched_files:
+    for localfile, temp_file_name in zip(to_fetch, downloads):
+        if not temp_file_name:
+            failed_files.append(localfile.filename)
+            continue
+
         # since I downloaded to a temp file, I need to perform all validations on the temp file
         # this is why filerecord_for_validation is created
 
@@ -1539,6 +1577,7 @@ def process_command(options, args):
             cache_folder=options["cache_folder"],
             auth_file=options.get("auth_file"),
             region=options.get("region"),
+            jobs=options.get("jobs", DEFAULT_JOBS),
         )
     elif cmd == "upload":
         if not options.get("message"):
@@ -1697,7 +1736,17 @@ Supported commands are:
         dest="auth_file",
     )
 
+    parser.add_option(
+        "-j",
+        "--jobs",
+        type="int",
+        default=DEFAULT_JOBS,
+        help="Maximum simultaneous downloads for fetch (default: %default)",
+    )
+
     (options_obj, args) = parser.parse_args(argv[1:])
+    if options_obj.jobs < 1:
+        parser.error("--jobs must be positive")
 
     if not options_obj.base_url:
         tooltool_host = os.environ.get("TOOLTOOL_HOST", "tooltool.mozilla-releng.net")
