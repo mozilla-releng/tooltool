@@ -562,7 +562,7 @@ def test_command_fetch_no_url():
         fetch_files.assert_called_with('manifest.tt',
                                        ['https://tooltool.mozilla-releng.net/'],
                                        [], cache_folder=None, auth_file=None,
-                                       region=None)
+                                       region=None, jobs=8)
 
 
 def test_command_fetch():
@@ -570,7 +570,7 @@ def test_command_fetch():
         assert call_main('tooltool', 'fetch', 'a', 'b', '--url', 'http://foo/bar/') == 0
         fetch_files.assert_called_with('manifest.tt', ['http://foo/bar/'], ['a', 'b'],
                                        cache_folder=None, auth_file=None,
-                                       region=None)
+                                       region=None, jobs=8)
 
 
 def test_command_fetch_no_trailing_slash():
@@ -578,7 +578,7 @@ def test_command_fetch_no_trailing_slash():
         assert call_main('tooltool', 'fetch', 'a', 'b', '--url', 'http://foo/bar') == 0
         fetch_files.assert_called_with('manifest.tt', ['http://foo/bar/'], ['a', 'b'],
                                        cache_folder=None, auth_file=None,
-                                       region=None)
+                                       region=None, jobs=8)
 
 
 def test_command_fetch_region():
@@ -587,7 +587,7 @@ def test_command_fetch_region():
                       '--region', 'us-east-1') == 0
         fetch_files.assert_called_with('manifest.tt', ['http://foo/bar/'], ['a', 'b'],
                                        cache_folder=None, auth_file=None,
-                                       region='us-east-1')
+                                       region='us-east-1', jobs=8)
 
 
 def test_command_fetch_auth_file():
@@ -603,9 +603,19 @@ def test_command_fetch_auth_file():
             fetch_files.assert_called_with('manifest.tt', ['http://foo/bar/'],
                                            ['a', 'b'], cache_folder=None,
                                            auth_file="HOME/.tooltool-token",
-                                           region=None)
+                                           region=None, jobs=8)
     finally:
         os.path.expanduser = old_expanduser
+
+
+def test_command_fetch_jobs():
+    with mock.patch('tooltool.fetch_files') as fetch_files:
+        assert call_main('tooltool', 'fetch', '--jobs', '2') == 0
+        assert fetch_files.call_args.kwargs['jobs'] == 2
+        assert call_main('tooltool', 'fetch', '-j', '1') == 0
+        assert fetch_files.call_args.kwargs['jobs'] == 1
+        for invalid in ('0', '-1', 'bad'):
+            assert call_main('tooltool', 'fetch', '--jobs', invalid) == 'exit 2'
 
 
 def test_command_upload():
@@ -994,7 +1004,7 @@ class FetchTests(TestDirMixin, unittest.TestCase):
     def tearDown(self):
         self.tearDownTestDir()
 
-    def fake_fetch_file(self, urls, file_record, auth_file=None, region=None):
+    def fake_fetch_file(self, urls, file_record, auth_file=None, region=None, stop=None):
         self.assertEqual(urls, self.urls)
         if file_record.digest in self.server_files_by_hash:
             if self.server_corrupt:
@@ -1086,6 +1096,77 @@ class FetchTests(TestDirMixin, unittest.TestCase):
         self.assert_files('one', 'two')
         self.assert_cached_files('one', 'two')
 
+    def test_parallel_fetch(self):
+        self.make_manifest('manifest.tt', 'one', 'missing', 'two', 'three')
+        barrier = threading.Barrier(2, timeout=5)
+
+        def download(*args, **kwargs):
+            barrier.wait()
+            return self.fake_fetch_file(*args, **kwargs)
+
+        with mock.patch('tooltool.fetch_file', side_effect=download):
+            self.assertFalse(tooltool.fetch_files('manifest.tt', self.urls,
+                                                  cache_folder='cache', jobs=2))
+        self.assert_files('one', 'two', 'three')
+        self.assert_cached_files('one', 'two', 'three')
+
+    def test_serial_fetch(self):
+        self.make_manifest('manifest.tt', 'one', 'two')
+        caller = threading.current_thread()
+
+        def download(*args, **kwargs):
+            self.assertIs(threading.current_thread(), caller)
+            return self.fake_fetch_file(*args, **kwargs)
+
+        with mock.patch('tooltool.fetch_file', side_effect=download):
+            self.assertTrue(tooltool.fetch_files('manifest.tt', self.urls, jobs=1))
+        self.assert_files('one', 'two')
+
+    def test_invalid_jobs(self):
+        self.make_manifest('manifest.tt', 'one')
+        for jobs in (0, -1, 1.5):
+            with self.assertRaises(ValueError):
+                tooltool.fetch_files('manifest.tt', self.urls, jobs=jobs)
+
+    def test_worker_exception(self):
+        self.make_manifest('manifest.tt', 'one', 'two')
+        completed = threading.Event()
+        fetch = tooltool.fetch_file
+
+        def download(urls, record, **kwargs):
+            if record.filename == 'file-one':
+                path = self.fake_fetch_file(urls, record, **kwargs)
+                completed.set()
+                return path
+            self.assertTrue(completed.wait(5))
+            return fetch(urls, record, **kwargs)
+
+        with mock.patch('tooltool.fetch_file', side_effect=download), \
+                mock.patch('tooltool.request', side_effect=RuntimeError('unexpected')):
+            with self.assertRaisesRegex(RuntimeError, 'unexpected'):
+                tooltool.fetch_files('manifest.tt', self.urls)
+        self.assert_files()
+
+    def test_interrupted_fetch(self):
+        self.make_manifest('manifest.tt', 'one', 'two', 'three')
+        started = threading.Event()
+
+        def download(urls, record, stop, **kwargs):
+            started.set()
+            self.assertTrue(stop.wait(5))
+            return None
+
+        def interrupt(futures):
+            self.assertTrue(started.wait(5))
+            raise KeyboardInterrupt
+
+        with mock.patch('tooltool.fetch_file', side_effect=download) as fetch, \
+                mock.patch('tooltool.as_completed', side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                tooltool.fetch_files('manifest.tt', self.urls, jobs=2)
+        self.assertLessEqual(fetch.call_count, 2)
+        self.assert_files()
+
     def test_missing_not_on_server(self):
         """When the file is missing everywhere including the server, fetch fails"""
         self.make_manifest('manifest.tt', 'ninetynine')
@@ -1160,7 +1241,7 @@ class FetchTests(TestDirMixin, unittest.TestCase):
             self.assertTrue(tooltool.fetch_files('manifest.tt', self.urls, cache_folder='cache',
                                                  region='ca-north-2'))
             fetch_file.assert_called_with(self.urls, mock.ANY, auth_file=None,
-                                          region='ca-north-2')
+                                          region='ca-north-2', stop=mock.ANY)
         self.assert_files('one')
         self.assert_cached_files('one')
 
@@ -1354,6 +1435,21 @@ class FetchFileTests(BaseFileRecordTest, TestDirMixin):
             self.assertTrue(filename)
             self.assertEqual(open(filename, encoding='utf-8').read(), 'abcd')
             os.unlink(filename)
+
+    def test_cancel_during_read(self):
+        stop = threading.Event()
+
+        def read(size):
+            stop.set()
+            return b'partial'
+
+        before = os.listdir()
+        with mock.patch('urllib.request.urlopen') as urlopen:
+            urlopen.return_value.read.side_effect = read
+            self.assertIsNone(tooltool.fetch_file(['http://a'], self.test_record, stop=stop))
+            self.assertEqual(urlopen.call_args.kwargs['timeout'], 30)
+            urlopen.return_value.read.assert_called_once()
+        self.assertCountEqual(os.listdir(), before)
 
     def test_fetch_file_fails(self):
         with self.mocked_urllib2({}):

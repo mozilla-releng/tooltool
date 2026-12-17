@@ -21,6 +21,12 @@ overwrite by default.  In this case, tooltool will exit with a non-0 exit value.
 If overwrite mode is enabled, tooltool will overwrite the local file with the
 file specified in the manifest.
 
+By default, `tooltool.py fetch` downloads up to eight missing files at a time.
+Use `--jobs N` (or `-j N`) to set the limit. For example, `tooltool.py fetch -j 1`
+downloads files one at a time. Validation, cache updates and unpacking remain
+sequential. Ctrl-C stops queued downloads and signals active transfers to stop
+between reads. Download socket operations time out after 30 seconds.
+
 ## Server
 
 This repository contains only the tooltool client -- `tooltool.py`.
